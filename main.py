@@ -719,11 +719,20 @@ def start_test(tid: int, u=Depends(me), s=Depends(db)):
     return payload(a)
 
 
+def tally(result):
+    """Right / wrong / unanswered counts from a stored result's review."""
+    review = (result or {}).get("review") or []
+    correct = sum(q.get("you") is not None and q.get("you") == q.get("a") for q in review)
+    skipped = sum(q.get("you") is None for q in review)
+    return {"correct": correct, "wrong": len(review) - correct - skipped, "skipped": skipped, "total": len(review)}
+
+
 @app.get("/api/results")
 def student_results(u=Depends(me), s=Depends(db)):
     import datetime
-    return [{"id": a.id, "title": a.title, "score": a.score,
-             "out_of": 400 if a.kind == "aloc" else 100,
+    return [{"id": a.id, "title": a.title, "score": a.score, "kind": a.kind,
+             "out_of": 400 if a.kind == "aloc" else 100, **tally(a.result),
+             "subjects": (a.result or {}).get("subjects", []),
              "created_at": datetime.datetime.fromtimestamp(a.created, datetime.timezone.utc).isoformat()}
             for a in s.query(Attempt).filter_by(user_id=u.id, submitted=True).order_by(Attempt.id.desc()).limit(100)]
 

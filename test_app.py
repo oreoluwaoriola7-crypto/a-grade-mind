@@ -203,4 +203,6 @@ def test_student_can_reopen_own_result_breakdown_only(monkeypatch):
     review=r.json()['review']
     assert [(q['you'],q['a']) for q in review]==[(1,1),(1,0),(None,0)]                 # right, wrong, unanswered
     assert c.get(f'/api/attempts/{aid}/result',headers=other).status_code==404        # another student's result
-    assert c.get('/api/results',headers=student).json()[0]['id']==aid
+    row=c.get('/api/results',headers=student).json()[0]
+    assert row['id']==aid and (row['correct'],row['wrong'],row['skipped'],row['total'])==(1,1,1,3)
+    assert c.get('/api/results',headers=other).json()==[]                              # each student sees only their own

@@ -9,3 +9,70 @@
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
 
 .subject-tabs{display:flex;flex-wrap:wrap;gap:8px}.subject-tabs button{white-space:normal;text-align:left;flex:1 1 140px}.subject-tabs button small{display:block;font-size:11px;font-weight:400;opacity:.8;margin-top:4px}
+
+/* ---------- Fluid layout: scales with the device instead of fixed breakpoints ---------- */
+/* Keep the original design at desktop size; below that, sizes shrink smoothly with screen width. */
+main{overflow-x:clip}
+.wrap{padding-left:clamp(16px,5vw,30px);padding-right:clamp(16px,5vw,30px)}
+.site-header{padding:0 clamp(16px,5vw,30px);height:clamp(66px,13vw,104px)}
+.site-header .btn{font-size:clamp(11px,3.1vw,12px);padding:10px clamp(11px,3vw,19px);gap:6px}
+.hero{grid-template-columns:minmax(0,1fr) minmax(0,1fr);padding-top:clamp(28px,7vw,74px);padding-bottom:clamp(28px,7vw,80px)}
+.hero h1{font-size:clamp(34px,4vw + 16px,66px);letter-spacing:-.047em;overflow-wrap:break-word}
+.hero-copy>p{font-size:clamp(14px,3.8vw,15px)}
+.section{padding-top:clamp(44px,9vw,82px);padding-bottom:clamp(36px,8vw,75px)}
+.section-head h2,.about h2{font-size:clamp(27px,7.5vw,38px)}
+.cta{padding:clamp(24px,6vw,43px)}
+.cta h2{font-size:clamp(24px,6.8vw,33px)}
+.portrait{height:clamp(280px,92vw,415px)}
+.login-intro h1{font-size:clamp(36px,5vw + 10px,63px)}
+
+/* Hero illustration: every size is a multiple of --u, which is 1px when there is room
+   and shrinks proportionally when the column is narrower than the 470px design. */
+.hero,.hero-art{container-type:inline-size}
+.hero-art{--u:min(1px,100cqw / 470);transform:none!important;margin:0 auto!important;width:100%;min-height:calc(425 * min(1px,100cqw / 470))}
+.hero-art .orb-one{width:calc(390*var(--u));height:calc(390*var(--u));right:calc(5*var(--u));top:calc(20*var(--u))}
+.hero-art .orb-two{width:calc(310*var(--u));height:calc(310*var(--u));right:calc(48*var(--u));top:calc(62*var(--u))}
+.hero-art .orbit-label{right:0;top:0;font-size:max(6px,calc(8*var(--u)));letter-spacing:calc(2*var(--u))}
+.hero-art .study-card{width:calc(370*var(--u));min-width:0;padding:calc(23*var(--u));border-radius:calc(14*var(--u))}
+.hero-art .study-card-top{gap:calc(9*var(--u));font-size:max(6px,calc(8*var(--u)))}
+.hero-art .study-card-top b{font-size:calc(11*var(--u))}
+.hero-art .mini-icon{width:calc(36*var(--u));height:calc(36*var(--u));border-radius:calc(9*var(--u))}
+.hero-art .mini-icon svg{width:calc(22*var(--u));height:calc(22*var(--u))}
+.hero-art .live-dot{width:calc(7*var(--u));height:calc(7*var(--u))}
+.hero-art .study-title{font-size:calc(26*var(--u));margin:calc(28*var(--u)) 0 calc(22*var(--u))}
+.hero-art .score-art{gap:calc(20*var(--u))}
+.hero-art .ring{width:calc(139*var(--u));height:calc(139*var(--u));border-width:calc(7*var(--u))}
+.hero-art .ring b{font-size:calc(36*var(--u))}
+.hero-art .ring small{font-size:max(5px,calc(6*var(--u)))}
+.hero-art .tag{font-size:max(6px,calc(9*var(--u)));padding:calc(5*var(--u)) calc(8*var(--u))}
+.hero-art .score-art p{font-size:calc(18*var(--u));margin:calc(12*var(--u)) 0 calc(7*var(--u))}
+.hero-art .score-art small{font-size:max(6px,calc(8*var(--u)))}
+.hero-art .study-bottom{margin-top:calc(24*var(--u));padding-top:calc(14*var(--u));font-size:max(6px,calc(9*var(--u)))}
+.hero-art .study-bottom svg{width:calc(16*var(--u));height:calc(16*var(--u))}
+.hero-art .float-card{right:calc(-5*var(--u));bottom:calc(4*var(--u));gap:calc(12*var(--u));padding:calc(16*var(--u)) calc(18*var(--u));border-radius:calc(11*var(--u))}
+.hero-art .float-card b{font-size:calc(12*var(--u))}
+.hero-art .float-card small{font-size:max(6px,calc(9*var(--u)))}
+.hero-art .float-card>svg{width:calc(18*var(--u));height:calc(18*var(--u))}
+.hero-art .float-icon{width:calc(38*var(--u));height:calc(38*var(--u));border-radius:calc(9*var(--u))}
+.hero-art .float-icon svg{width:calc(21*var(--u));height:calc(21*var(--u))}
+.hero-art .star-art{font-size:calc(57*var(--u));top:calc(4*var(--u));left:calc(7*var(--u))}
+
+@media(max-width:800px){
+  .hero{grid-template-columns:minmax(0,1fr)}
+  .hero h1{font-size:clamp(32px,11vw,59px)}
+  .feature-strip{grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));font-size:clamp(11px,3.2vw,12px);padding:20px clamp(16px,5vw,30px)}
+  .stories{grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))}
+}
+@media(max-width:560px){
+  .hero .eyebrow,.section .eyebrow,.about .eyebrow{font-size:10px;letter-spacing:1.2px}
+  .cta .eyebrow{font-size:9px}
+  .stories article{padding:20px 18px}
+  .stories h3{font-size:16px}
+  .stories p{font-size:13px;line-height:1.7}
+  .pending{font-size:10px}
+  .section-head p{font-size:13px}
+  .features p,.about p{font-size:14px}
+  .button-row{gap:12px 18px}
+  .hero .button-row .btn{width:100%;max-width:320px}
+  footer{justify-content:center;text-align:center}
+}

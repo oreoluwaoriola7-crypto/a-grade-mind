@@ -586,6 +586,15 @@ def extract_objectives(pdf: bytes):
                  "a": list(q["options"]).index(q["correctAnswer"]), "review": False} for q in questions]
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or b"").decode("utf-8", "replace")
+        if "Image-bearing PDF" in err:
+            raise HTTPException(422, "This PDF contains an image (a logo, diagram or scanned page). "
+                                     "Remove images and export again as a text-only PDF.")
+        if "Invalid text length" in err:
+            raise HTTPException(422, "No readable text was found. Scanned or photographed PDFs cannot be read; "
+                                     "export the document from Word or Google Docs as PDF instead.")
+        raise HTTPException(422, "Use a text PDF, up to 25 pages and 10 MB, without images or diagrams. Scanned PDFs cannot be read. Follow the example format below.")
     except (subprocess.SubprocessError, UnicodeError):
         raise HTTPException(422, "Use a text PDF, up to 25 pages and 10 MB, without images or diagrams. Scanned PDFs cannot be read. Follow the example format below.")
 

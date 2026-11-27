@@ -170,3 +170,17 @@ def test_history_is_per_student_and_answers_stay_private():
         assert not m.question_history(db,v.id)
         assert m.payload(a)['repeated_questions']==1
         assert 'a' not in m.payload(a)['questions'][0]
+
+
+def test_objective_parser_tolerates_common_pdf_layouts():
+    from objective_parser import parse_objectives
+    q = ['1. What is 2 + 2?', 'A. 3', 'B. 4', 'C. 5', 'D. 6', '2. Capital of Nigeria?', 'A. Lagos', 'B. Abuja', 'C. Kano', 'D. Ibadan']
+    answers = lambda text: [x['correctAnswer'] for x in parse_objectives(text)]
+    assert answers('\r\n'.join(q + ['Answer Key', '1. B', '2. B'])) == ['b', 'b']        # Windows line endings
+    assert answers('\n'.join(q + ['ANSWER KEY: 1-B, 2-C'])) == ['b', 'c']                 # key on the heading line
+    assert answers('\n'.join(q[:5] + ['Ans: B.'] + q[5:] + ['Answer: (C)'])) == ['b', 'c']  # inline variants
+    assert answers('1. Noble gas, e.g. for lamps?\nA. Neon B. Iron C. Zinc D. Lead Answer: A') == ['a']
+    parsed = parse_objectives('\n'.join(q[:5]) + '\n1\f' + '\n'.join(q[5:] + ['Answers', '1 B', '2 B']))
+    assert parsed[0]['options']['d'] == '6'                                                 # page number dropped
+    parsed = parse_objectives('Question 1: Mass 2.5 kg?\nA)\n7.5\nB)\n5\nC)\n2.5\nD)\n6\nKey\n1. A')
+    assert parsed[0]['options'] == {'a': '7.5', 'b': '5', 'c': '2.5', 'd': '6'} and parsed[0]['correctAnswer'] == 'a'

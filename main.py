@@ -728,5 +728,14 @@ def student_results(u=Depends(me), s=Depends(db)):
             for a in s.query(Attempt).filter_by(user_id=u.id, submitted=True).order_by(Attempt.id.desc()).limit(100)]
 
 
+@app.get("/api/attempts/{aid}/result")
+def attempt_result(aid: int, u=Depends(me), s=Depends(db)):
+    """Full per-question breakdown of one of the student's own submitted attempts."""
+    a = s.get(Attempt, aid)
+    if not a or a.user_id != u.id or not a.submitted or not a.result:
+        raise HTTPException(404, "Result not found.")
+    return {**a.result, "title": a.title, "late": a.late}
+
+
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

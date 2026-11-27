@@ -186,3 +186,21 @@ def test_objective_parser_tolerates_common_pdf_layouts():
     assert parsed[0]['options'] == {'a': '7.5', 'b': '5', 'c': '2.5', 'd': '6'} and parsed[0]['correctAnswer'] == 'a'
     parsed = parse_objectives('1. Which moves with cilia?\nA. Amoeba\nB. Spirogyra\nC. Paramecium\nD. Euglena\nAnswer: C. Paramecium')
     assert parsed[0]['correctAnswer'] == 'c' and parsed[0]['options']['d'] == 'Euglena'   # answer with option text
+
+
+def test_student_can_reopen_own_result_breakdown_only(monkeypatch):
+    teacher=signup('08000000021','teacher'); student=signup('08000000022'); other=signup('08000000023')
+    monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False},
+                                                         {'q':'3 + 3?','o':['6','7'],'a':0,'review':False},
+                                                         {'q':'1 + 1?','o':['2','5'],'a':0,'review':False}])
+    tid=c.post('/api/teacher/tests/upload',headers=teacher,data={'title':'Sums'},files={'file':('t.pdf',b'%PDF mock','application/pdf')}).json()['id']
+    c.post(f'/api/teacher/tests/{tid}/toggle',headers=teacher)
+    aid=c.post(f'/api/tests/{tid}/start',headers=student).json()['id']
+    assert c.get(f'/api/attempts/{aid}/result',headers=student).status_code==404      # not submitted yet
+    c.post(f'/api/attempts/{aid}/submit',headers=student,json={'answers':{'0':1,'1':1}})
+    r=c.get(f'/api/attempts/{aid}/result',headers=student)
+    assert r.status_code==200 and r.json()['title']=='Sums'
+    review=r.json()['review']
+    assert [(q['you'],q['a']) for q in review]==[(1,1),(1,0),(None,0)]                 # right, wrong, unanswered
+    assert c.get(f'/api/attempts/{aid}/result',headers=other).status_code==404        # another student's result
+    assert c.get('/api/results',headers=student).json()[0]['id']==aid

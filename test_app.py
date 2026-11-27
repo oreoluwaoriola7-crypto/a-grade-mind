@@ -184,3 +184,5 @@ def test_objective_parser_tolerates_common_pdf_layouts():
     assert parsed[0]['options']['d'] == '6'                                                 # page number dropped
     parsed = parse_objectives('Question 1: Mass 2.5 kg?\nA)\n7.5\nB)\n5\nC)\n2.5\nD)\n6\nKey\n1. A')
     assert parsed[0]['options'] == {'a': '7.5', 'b': '5', 'c': '2.5', 'd': '6'} and parsed[0]['correctAnswer'] == 'a'
+    parsed = parse_objectives('1. Which moves with cilia?\nA. Amoeba\nB. Spirogyra\nC. Paramecium\nD. Euglena\nAnswer: C. Paramecium')
+    assert parsed[0]['correctAnswer'] == 'c' and parsed[0]['options']['d'] == 'Euglena'   # answer with option text

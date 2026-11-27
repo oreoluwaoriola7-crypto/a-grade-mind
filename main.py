@@ -580,8 +580,10 @@ def extract_objectives(pdf: bytes):
             [sys.executable, os.path.join(os.path.dirname(__file__), "extract_pdf.py")],
             input=pdf, capture_output=True, timeout=25, check=True)
         questions = parse_objectives(result.stdout.decode("utf-8"))
-        if any(not q["correctAnswer"] for q in questions):
-            raise ValueError("Every question must have an answer. Add an Answer key section or Answer: B after each question.")
+        missing = [q["id"][1:] for q in questions if not q["correctAnswer"]]
+        if missing:
+            shown = ", ".join(missing[:15]) + (" ..." if len(missing) > 15 else "")
+            raise ValueError(f"No answer found for question(s) {shown}. Add an Answer key section or Answer: B after each question.")
         return [{"q": clean(q["text"]), "o": [clean(v) for v in q["options"].values()],
                  "a": list(q["options"]).index(q["correctAnswer"]), "review": False} for q in questions]
     except ValueError as exc:

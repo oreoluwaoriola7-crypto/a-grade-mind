@@ -12,7 +12,8 @@ _KEY_PAIR = re.compile(r'(?i)(?<!\d)(\d{1,3})[ ]*[.):\-–=]?[ ]*\(?([a-e])\)?(?
 # "1.", "1)", "Q1.", "Question 1:" at the start of a line. A decimal like "2.5" is not a question.
 _HEAD = re.compile(r'(?im)^[ ]*(?:q(?:uestion)?[ ]*\.?[ ]*)?(\d{1,3})[ ]*[.):](?!\d)[ ]*')
 # Inline answer lines: "Answer: B", "Ans - (b).", "Correct answer = B". May be merged onto an option line.
-_INLINE = re.compile(r'(?i)(?:^|(?<=\s))(?:correct[ ]+answer|answer|ans)[ ]*[:\-–=][ ]*\(?([a-e])\)?[.)]?[ ]*$', re.M)
+_INLINE = re.compile(r'(?i)(?:^|(?<=\s))(?:correct[ ]+answer|answer|ans)[ ]*[:\-–=][ ]*\(?([a-e])\)?(?:[.)][^\n]*)?[ ]*$', re.M)
+# ^ also accepts "Answer: C. Paramecium" (letter followed by the option text).
 # Page furniture at the top/bottom of a page: "Page 2", "Page 2 of 5", "- 2 -", "2/5", or a bare "2".
 _PAGE_NO = re.compile(r'(?i)^[ ]*(?:page[ ]*\d{1,3}(?:[ ]*(?:of|/)[ ]*\d{1,3})?|[-–][ ]*\d{1,3}[ ]*[-–]|\d{1,3}[ ]*/[ ]*\d{1,3}|\d{1,3})[ ]*$')
 _ENDS_WITH_MARKER = re.compile(r'(?:^|\s)\(?[A-Ea-e][.)]$|^[ ]*(?:q(?:uestion)?[ ]*)?\d{1,3}[.):]$', re.I)

@@ -1,4 +1,4 @@
-import os, tempfile, time
+import os, sys, tempfile, time
 os.environ['DATABASE_URL']='sqlite:///'+tempfile.mktemp(suffix='.db')
 os.environ['JWT_SECRET']='test-only-secret-that-is-at-least-32-characters'
 os.environ['TEACHER_CODE']='test-teacher-code'
@@ -296,3 +296,32 @@ def test_math_jamb_pdf_parses():
     qs=m.extract_objectives(pdf.read_bytes())
     assert len(qs)==50 and qs[2]['o']==['x = 2, y = 3','x = 3, y = 2','x = 4, y = 1','x = 5, y = 2']
     assert qs[2]['a'] is None and qs[46]['a'] is None and sum(q['review'] for q in qs)==11
+
+
+def test_every_teacher_sees_all_results(monkeypatch):
+    owner=signup('08035550300','teacher'); other=signup('08035550301','teacher'); student=signup('08035550302')
+    monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False}])
+    tid=c.post('/api/teacher/tests/upload',headers=owner,data={'title':'Shared maths'},files={'file':('t.pdf',b'%PDF mock','application/pdf')}).json()['id']
+    c.post(f'/api/teacher/tests/{tid}/toggle',headers=owner,json={})
+    aid=c.post(f'/api/tests/{tid}/start',headers=student).json()['id']
+    assert c.post(f'/api/attempts/{aid}/submit',headers=student,json={'answers':{'0':1}}).status_code==200
+    listed=[t for t in c.get('/api/teacher/all-tests',headers=other).json() if t['id']==tid][0]
+    assert listed['submitted']==1 and not listed['mine'] and listed['teacher']=='Test user'
+    rows=c.get(f'/api/teacher/tests/{tid}/results',headers=other).json()
+    assert rows[0]['phone']=='08035550302' and rows[0]['score']==100
+    assert c.get(f'/api/teacher/tests/{tid}/results',headers=student).status_code==403
+    assert c.get('/api/teacher/all-tests',headers=student).status_code==403
+
+
+def test_owner_reset_script(monkeypatch, capsys):
+    import reset_password, getpass
+    signup('09162184701','teacher')
+    answers=iter(['owner-new-password','owner-new-password'])
+    monkeypatch.setattr(getpass,'getpass',lambda prompt='':next(answers))
+    monkeypatch.setenv('DATABASE_URL',os.environ['DATABASE_URL'])
+    monkeypatch.setattr(sys,'argv',['reset_password.py','+234 916 218 4701'])
+    reset_password.main()
+    code=capsys.readouterr().out.split('not shown again):')[1].split()[0]
+    assert c.post('/api/auth/login',json={'phone':'09162184701','password':'owner-new-password'}).status_code==200
+    r=c.post('/api/auth/recover',json={'phone':'09162184701','recovery_code':code,'new_password':'after-recovery-pw'})
+    assert r.status_code==200

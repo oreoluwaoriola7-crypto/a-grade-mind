@@ -6,7 +6,7 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Req
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import List, Optional
-from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, ForeignKey, JSON, update, text
+from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, ForeignKey, JSON, update, text, func
 from sqlalchemy.orm import sessionmaker, declarative_base
 
 # ---------- config ----------
@@ -796,10 +796,26 @@ def toggle(tid: int, u=Depends(teacher), s=Depends(db)):
 
 @app.get("/api/teacher/tests/{tid}/results")
 def results(tid: int, u=Depends(teacher), s=Depends(db)):
-    own_test(s, u, tid)
+    """Every teacher can see every student's result for any test, not only tests they uploaded."""
+    if not s.get(Test, tid):
+        raise HTTPException(404, "Test not found.")
     rows = s.query(Attempt, User).join(User, User.id == Attempt.user_id) \
         .filter(Attempt.test_id == tid, Attempt.submitted == True).order_by(Attempt.score.desc()).all()  # noqa: E712
-    return [{"username": x.username, "phone": x.phone, "score": a.score, "late": a.late} for a, x in rows]
+    return [{"username": x.username, "phone": x.phone, "score": a.score, "late": a.late, "taken": a.created}
+            for a, x in rows]
+
+
+@app.get("/api/teacher/all-tests")
+def all_tests(u=Depends(teacher), s=Depends(db)):
+    """All tests from all teachers, with how many students have submitted each."""
+    owners = {x.id: x.username for x in s.query(User).filter_by(role="teacher").all()}
+    done = dict(s.query(Attempt.test_id, func.count(Attempt.id))
+                .filter(Attempt.kind == "test", Attempt.submitted == True)  # noqa: E712
+                .group_by(Attempt.test_id).all())
+    return [{"id": t.id, "title": t.title, "subject": t.subject, "published": t.published,
+             "teacher": owners.get(t.owner_id, ""), "mine": t.owner_id == u.id,
+             "submitted": done.get(t.id, 0), "created": t.created}
+            for t in s.query(Test).order_by(Test.id.desc()).all()]
 
 
 class ResetIn(BaseModel):

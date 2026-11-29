@@ -12,8 +12,8 @@ def signup(phone, role='student'):
     return {'Authorization':'Bearer '+r.json()['token']}
 
 def test_reset_workflow():
-    teacher=signup('08000000001','teacher'); student=signup('08000000002')
-    reset={'phone':'08000000002','password':'temporary-password'}
+    teacher=signup('08030000001','teacher'); student=signup('08030000002')
+    reset={'phone':'08030000002','password':'temporary-password'}
     assert c.post('/api/teacher/students/reset',headers=student,json=reset).status_code==403
     assert c.post('/api/teacher/students/reset',headers=teacher,json=reset).status_code==200
     assert c.get('/api/tests',headers=student).status_code==401
@@ -33,7 +33,7 @@ def test_reset_workflow():
     assert c.post('/api/auth/login',json={'phone':reset['phone'],'password':reset['password']}).status_code==401
 
 def test_publish_gate_and_scoring(monkeypatch):
-    teacher=signup('08000000003','teacher'); student=signup('08000000004')
+    teacher=signup('08030000003','teacher'); student=signup('08030000004')
     monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':True}])
     r=c.post('/api/teacher/tests/upload',headers=teacher,data={'title':'Math'},files={'file':('test.pdf',b'%PDF mock','application/pdf')})
     assert r.status_code==200 and not r.json()['published']
@@ -159,10 +159,10 @@ def test_provider_failure_uses_saved_bank_without_repeated_calls(monkeypatch):
 
 
 def test_history_is_per_student_and_answers_stay_private():
-    teacher=signup('08000000008'); other=signup('08000000009')
+    teacher=signup('08030000008'); other=signup('08030000009')
     with m.Session.begin() as db:
-        u=db.query(m.User).filter_by(phone='08000000008').one()
-        v=db.query(m.User).filter_by(phone='08000000009').one()
+        u=db.query(m.User).filter_by(phone='08030000008').one()
+        v=db.query(m.User).filter_by(phone='08030000009').one()
         q={'s':'Physics','q':'History question','o':['x','y'],'a':0,'repeated':True}
         a=m.Attempt(user_id=u.id,kind='aloc',qdata=[q],answers={},deadline=time.time()+100,submitted=True)
         db.add(a);db.flush()
@@ -186,10 +186,19 @@ def test_objective_parser_tolerates_common_pdf_layouts():
     assert parsed[0]['options'] == {'a': '7.5', 'b': '5', 'c': '2.5', 'd': '6'} and parsed[0]['correctAnswer'] == 'a'
     parsed = parse_objectives('1. Which moves with cilia?\nA. Amoeba\nB. Spirogyra\nC. Paramecium\nD. Euglena\nAnswer: C. Paramecium')
     assert parsed[0]['correctAnswer'] == 'c' and parsed[0]['options']['d'] == 'Euglena'   # answer with option text
+    # Key table first (one cell per line, a voided entry, notes), then pages with a running header.
+    key_first = ('TEACHER’S ANSWER KEY\n1\nB\n2\nNO VALID OPTION\nQuestion 2: no option is right.\n'
+                 'Practice Paper\nPage 1\f' + 'Practice Paper\nPage 2\n' + '\n'.join(q[:5]) + '\f'
+                 'Practice Paper\nPage 3\n' + '\n'.join(q[5:]))
+    parsed = parse_objectives(key_first)
+    assert [x['correctAnswer'] for x in parsed] == ['b', ''] and parsed[1]['voided'] and parsed[1]['needs_review']
+    assert parsed[0]['options']['d'] == '6' and not parsed[0]['needs_review']            # header not in option
+    parsed = parse_objectives('1. Convert 101■ to base ten.\nA. 3\nB. 4\nC. 5\nD. 6\nAnswer key\n1. C')
+    assert parsed[0]['correctAnswer'] == 'c' and parsed[0]['broken_symbols'] and parsed[0]['needs_review']
 
 
 def test_student_can_reopen_own_result_breakdown_only(monkeypatch):
-    teacher=signup('08000000021','teacher'); student=signup('08000000022'); other=signup('08000000023')
+    teacher=signup('08030000021','teacher'); student=signup('08030000022'); other=signup('08030000023')
     monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False},
                                                          {'q':'3 + 3?','o':['6','7'],'a':0,'review':False},
                                                          {'q':'1 + 1?','o':['2','5'],'a':0,'review':False}])
@@ -206,3 +215,84 @@ def test_student_can_reopen_own_result_breakdown_only(monkeypatch):
     row=c.get('/api/results',headers=student).json()[0]
     assert row['id']==aid and (row['correct'],row['wrong'],row['skipped'],row['total'])==(1,1,1,3)
     assert c.get('/api/results',headers=other).json()==[]                              # each student sees only their own
+
+
+def test_teacher_fixes_lost_maths_symbols_before_publishing(monkeypatch):
+    teacher=signup('08030000031','teacher')
+    monkeypatch.setattr(m,'extract_objectives',lambda pdf:[
+        {'q':'Convert 101■ to base ten.','o':['3','4','5','6'],'a':2,'review':True},
+        {'q':'Evaluate 3/5 + 2/3','o':['17/15','16/15','13/15','11/15'],'a':None,'review':True}])
+    tid=c.post('/api/teacher/tests/upload',headers=teacher,files={'file':('t.pdf',b'%PDF-1.4','application/pdf')},
+               data={'title':'Maths'}).json()['id']
+    q1,q2=c.get(f'/api/teacher/tests/{tid}',headers=teacher).json()
+    assert q2['a'] is None and q1['review'] and q2['review']
+    put=lambda row,**b:c.put(f"/api/teacher/tests/{tid}/questions/{row['id']}",headers=teacher,json=b)
+    r=put(q1,a=2); assert r.status_code==422 and '■' in r.json()['detail']           # still has a lost symbol
+    assert c.post(f'/api/teacher/tests/{tid}/toggle',headers=teacher).status_code==409
+    assert put(q1,a=2,q='Convert 101₂ to base ten.').status_code==200
+    assert put(q2,a=0,o=['19/15','16/15','13/15','11/15']).status_code==200          # teacher corrected option A
+    assert put(q2,a=0,o=['only one']).status_code==422                                # option count must not change
+    assert c.post(f'/api/teacher/tests/{tid}/toggle',headers=teacher).json()['published']
+    assert put(q1,a=2,q='Changed after publishing').status_code==409
+    q1,q2=c.get(f'/api/teacher/tests/{tid}',headers=teacher).json()
+    assert q1['q']=='Convert 101₂ to base ten.' and q2['o'][0]=='19/15' and not q1['review']
+
+
+def register_raw(phone, role='student'):
+    return c.post('/api/auth/register',json={'phone':phone,'username':'Test user','password':'original-password','role':role,'teacher_code':'test-teacher-code'})
+
+
+def test_nigerian_phone_validation():
+    for bad in ['08000000001','01234567890','05031234567','0703123456','080312345678','07001234567','+44 7911 123456','abc']:
+        r=register_raw(bad)
+        assert r.status_code==422 and 'Nigerian' in r.json()['detail'],bad
+    # International and spaced forms are stored in the local 11-digit form.
+    assert register_raw('+234 813 555 0001').status_code==200
+    assert register_raw('08135550001').status_code==409
+    assert c.post('/api/auth/login',json={'phone':'2348135550001','password':'original-password'}).status_code==200
+    for good in ['07015550002','09165550003','0905-555-0004','0811 555 0005']:
+        assert register_raw(good).status_code==200,good
+
+
+def test_teacher_recovery_code():
+    r=register_raw('08035550100','teacher')
+    assert r.status_code==200
+    code=r.json()['recovery_code']
+    old={'Authorization':'Bearer '+r.json()['token']}
+    assert 'recovery_code' not in register_raw('08035550101').json()  # students get none
+    # Wrong code fails; lower case and missing dashes are accepted.
+    bad=c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':'AAAA-BBBB-CCCC','new_password':'brand-new-password'})
+    assert bad.status_code==401
+    r=c.post('/api/auth/recover',json={'phone':'0803 555 0100','recovery_code':code.replace('-','').lower(),'new_password':'brand-new-password'})
+    assert r.status_code==200 and r.json()['recovery_code']!=code
+    fresh=r.json()['recovery_code']
+    assert c.get('/api/auth/me',headers=old).status_code==401  # other sessions signed out
+    assert c.post('/api/auth/login',json={'phone':'08035550100','password':'original-password'}).status_code==401
+    assert c.post('/api/auth/login',json={'phone':'08035550100','password':'brand-new-password'}).status_code==200
+    # A used code cannot be reused.
+    assert c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':code,'new_password':'another-password-1'}).status_code==401
+    # Students cannot use teacher recovery.
+    assert c.post('/api/auth/recover',json={'phone':'08035550101','recovery_code':code,'new_password':'another-password-1'}).status_code==401
+    # Regenerating needs the current password and cancels the previous code.
+    h={'Authorization':'Bearer '+r.json()['token']}
+    assert c.post('/api/auth/recovery-code',headers=h,json={'password':'wrong-password'}).status_code==400
+    newer=c.post('/api/auth/recovery-code',headers=h,json={'password':'brand-new-password'}).json()['recovery_code']
+    assert c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':fresh,'new_password':'another-password-1'}).status_code==401
+    assert c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':newer,'new_password':'another-password-1'}).status_code==200
+
+
+def test_recovery_rate_limit():
+    register_raw('08035550200','teacher')
+    for _ in range(5):
+        assert c.post('/api/auth/recover',json={'phone':'08035550200','recovery_code':'AAAA-BBBB-CCCC','new_password':'brand-new-password'}).status_code==401
+    assert c.post('/api/auth/recover',json={'phone':'08035550200','recovery_code':'AAAA-BBBB-CCCC','new_password':'brand-new-password'}).status_code==429
+
+
+def test_math_jamb_pdf_parses():
+    import pathlib, pytest
+    pdf=pathlib.Path(__file__).parent.parent/'mathematics_jamb_standard_50_questions_with_answer_key.pdf'
+    if not pdf.exists():
+        pytest.skip('sample PDF not present')
+    qs=m.extract_objectives(pdf.read_bytes())
+    assert len(qs)==50 and qs[2]['o']==['x = 2, y = 3','x = 3, y = 2','x = 4, y = 1','x = 5, y = 2']
+    assert qs[2]['a'] is None and qs[46]['a'] is None and sum(q['review'] for q in qs)==11

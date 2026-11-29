@@ -187,3 +187,6 @@ main{overflow-x:clip}
 .attempt-card .review-answers>h3{display:none}
 .attempt-card>.fine{padding:0 20px 16px}
 @media(max-width:560px){.attempt-top{padding:16px;align-items:flex-start}.attempt-score strong{font-size:22px}}
+.draft-question input{max-width:none}.draft-question.needs-fix{border-left:3px solid var(--orange);padding-left:14px;background:#fdf3ec}.fix-note{font-size:12px!important;color:#a5552f!important;margin-top:6px}
+.math-keys{position:sticky;top:0;z-index:5;background:#fffefb;border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:14px 0}.math-keys .fine{margin-bottom:8px}.key-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:6px}.key-row>span{font-size:10px;color:#7c8777;width:105px;flex-shrink:0}.key-row button{min-width:34px;height:34px;border:1px solid #d8ddd3;border-radius:5px;background:#fff;font-size:16px;font-family:'Cambria Math','Segoe UI Symbol',Georgia,serif}.key-row button:hover{background:#eff1e8}
+@media(max-width:560px){.key-row>span{width:100%}.key-row button{min-width:31px;height:31px}}

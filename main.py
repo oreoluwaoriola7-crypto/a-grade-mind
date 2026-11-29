@@ -5,6 +5,7 @@ import httpx, jwt
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from typing import List, Optional
 from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, ForeignKey, JSON, update, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 
@@ -101,6 +102,14 @@ class AuthAudit(Base):
     created = Column(Float, default=time.time)
 
 
+class TeacherRecovery(Base):
+    """One-time recovery code a teacher saves at sign-up to reset a forgotten password."""
+    __tablename__ = "teacher_recovery"
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    code_hash = Column(String(300), nullable=False)
+    created = Column(Float, default=time.time)
+
+
 class QuestionBank(Base):
     __tablename__ = "question_bank"
     subject = Column(String(80), primary_key=True)
@@ -158,6 +167,47 @@ def auth_state(s, uid):
         s.add(state)
         s.flush()
     return state
+
+
+# Nigerian mobile numbers: 070x, 080x, 081x, 090x, 091x (MTN, Airtel, Glo, 9mobile and others).
+# 0700/0800 are toll and toll-free service numbers, not phones.
+NG_MOBILE = re.compile(r"0(?:70[1-9]|80[2-9]|81\d|90[1-9]|91\d)\d{7}")
+
+
+def normalise_phone(raw):
+    """'+234 803-123-4567', '2348031234567' and '0803 123 4567' all become '08031234567'."""
+    phone = re.sub(r"[\s\-().]", "", raw or "")[:20]
+    if phone.startswith("+"):
+        phone = phone[1:]
+    if phone.startswith("234") and len(phone) == 13:
+        phone = "0" + phone[3:]
+    return phone
+
+
+def valid_nigerian_phone(raw):
+    phone = normalise_phone(raw)
+    if not NG_MOBILE.fullmatch(phone):
+        raise HTTPException(422, "Enter a real Nigerian mobile number, e.g. 0803 123 4567. "
+                                 "It must be 11 digits starting with 070, 080, 081, 090 or 091.")
+    return phone
+
+
+RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I mix-ups
+
+
+def new_recovery_code(s, uid):
+    """Replace the teacher's recovery code and return the new one. Only its hash is stored."""
+    raw = "".join(random.SystemRandom().choice(RECOVERY_ALPHABET) for _ in range(12))
+    row = s.get(TeacherRecovery, uid)
+    if row is None:
+        row = TeacherRecovery(user_id=uid, code_hash="")
+        s.add(row)
+    row.code_hash, row.created = hp(raw), time.time()
+    return "-".join(raw[i:i + 4] for i in range(0, 12, 4))
+
+
+def clean_recovery_code(value):
+    return re.sub(r"[^A-Z0-9]", "", (value or "").upper())[:24]
 
 
 def valid_password(value):
@@ -250,9 +300,7 @@ def change_password(b: ChangePassword, u=Depends(me), s=Depends(db)):
 
 @app.post("/api/auth/register")
 def register(b: Reg, s=Depends(db)):
-    phone = re.sub(r"\s", "", b.phone)
-    if not re.fullmatch(r"0\d{10}", phone):
-        raise HTTPException(422, "Enter a valid 11-digit Nigerian phone number.")
+    phone = valid_nigerian_phone(b.phone)
     valid_password(b.password)
     if len(b.username.strip()) < 3:
         raise HTTPException(422, "Username needs at least 3 characters.")
@@ -262,13 +310,18 @@ def register(b: Reg, s=Depends(db)):
         raise HTTPException(409, "This phone number is already registered. Log in instead.")
     u = User(phone=phone, username=b.username.strip()[:40], pw=hp(b.password),
              role="teacher" if b.role == "teacher" else "student")
-    s.add(u); s.commit()
-    return user_out(u, s)
+    s.add(u); s.flush()
+    code = new_recovery_code(s, u.id) if u.role == "teacher" else None
+    s.commit()
+    out = user_out(u, s)
+    if code:
+        out["recovery_code"] = code
+    return out
 
 
 @app.post("/api/auth/login")
 def login(b: Login, s=Depends(db)):
-    phone = re.sub(r"\s", "", b.phone)
+    phone = normalise_phone(b.phone)
     n, t0 = FAILS.get(phone, (0, time.time()))
     if time.time() - t0 > 600:
         n, t0 = 0, time.time()
@@ -283,6 +336,62 @@ def login(b: Login, s=Depends(db)):
         raise HTTPException(401, "Temporary password expired. Ask your teacher for another reset.")
     FAILS.pop(phone, None)
     return user_out(u, s)
+
+
+class Recover(BaseModel):
+    phone: str
+    recovery_code: str
+    new_password: str
+
+
+RECOVER_FAILS = {}
+
+
+@app.post("/api/auth/recover")
+def recover(b: Recover, s=Depends(db)):
+    """Teacher forgot their password: phone + saved recovery code -> new password and a fresh code."""
+    phone = normalise_phone(b.phone)
+    n, t0 = RECOVER_FAILS.get(phone, (0, time.time()))
+    if time.time() - t0 > 900:
+        n, t0 = 0, time.time()
+    if n >= 5:
+        raise HTTPException(429, "Too many attempts. Wait 15 minutes and try again.")
+    valid_password(b.new_password)
+    code = clean_recovery_code(b.recovery_code)
+    u = s.query(User).filter_by(phone=phone, role="teacher").with_for_update().first()
+    row = s.get(TeacherRecovery, u.id) if u else None
+    if not u or not row or len(code) != 12 or not vp(code, row.code_hash):
+        RECOVER_FAILS[phone] = (n + 1, t0)
+        raise HTTPException(401, "Wrong phone number or recovery code. If you never saved a recovery code, "
+                                 "ask the site owner to reset your account.")
+    state = auth_state(s, u.id)
+    u.pw = hp(b.new_password)
+    state.version += 1  # signs out every other device
+    state.must_change, state.reset_expires = False, None
+    fresh = new_recovery_code(s, u.id)  # the used code stops working
+    s.add(AuthAudit(actor_id=u.id, student_id=u.id, action="teacher_recovered"))
+    s.commit()
+    RECOVER_FAILS.pop(phone, None)
+    FAILS.pop(phone, None)
+    out = user_out(u, s)
+    out["recovery_code"] = fresh
+    return out
+
+
+class NewRecoveryCode(BaseModel):
+    password: str
+
+
+@app.post("/api/auth/recovery-code")
+def regenerate_recovery_code(b: NewRecoveryCode, u=Depends(me), s=Depends(db)):
+    if u.role != "teacher":
+        raise HTTPException(403, "Teachers only.")
+    if len(b.password) > 128 or not vp(b.password, u.pw):
+        raise HTTPException(400, "Current password is incorrect.")
+    code = new_recovery_code(s, u.id)
+    s.add(AuthAudit(actor_id=u.id, student_id=u.id, action="recovery_code_created"))
+    s.commit()
+    return {"recovery_code": code}
 
 
 # ---------- text cleaning (questions may carry HTML) ----------
@@ -580,12 +689,16 @@ def extract_objectives(pdf: bytes):
             [sys.executable, os.path.join(os.path.dirname(__file__), "extract_pdf.py")],
             input=pdf, capture_output=True, timeout=25, check=True)
         questions = parse_objectives(result.stdout.decode("utf-8"))
-        missing = [q["id"][1:] for q in questions if not q["correctAnswer"]]
+        # A key entry like "NO VALID OPTION" is an answer the teacher must settle, not a missing one.
+        missing = [q["id"][1:] for q in questions if not q["correctAnswer"] and not q["voided"]]
         if missing:
             shown = ", ".join(missing[:15]) + (" ..." if len(missing) > 15 else "")
             raise ValueError(f"No answer found for question(s) {shown}. Add an Answer key section or Answer: B after each question.")
+        # Flagged questions (voided key entry or symbols lost in the PDF) block publishing until the
+        # teacher fixes them in the review screen; a voided one has no answer (None) until then.
         return [{"q": clean(q["text"]), "o": [clean(v) for v in q["options"].values()],
-                 "a": list(q["options"]).index(q["correctAnswer"]), "review": False} for q in questions]
+                 "a": list(q["options"]).index(q["correctAnswer"]) if q["correctAnswer"] else None,
+                 "review": q["needs_review"]} for q in questions]
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     except subprocess.CalledProcessError as exc:
@@ -640,15 +753,31 @@ def test_detail(tid: int, u=Depends(teacher), s=Depends(db)):
 
 class AIn(BaseModel):
     a: int
+    q: Optional[str] = None        # corrected question text (e.g. maths symbols retyped)
+    o: Optional[List[str]] = None  # corrected options, same count as before
+
+
+# Symbols a PDF lost when it was made (missing-glyph box, replacement character).
+LOST_SYMBOL = re.compile("[■□�]")
 
 
 @app.put("/api/teacher/tests/{tid}/questions/{qid}")
 def set_answer(tid: int, qid: int, b: AIn, u=Depends(teacher), s=Depends(db)):
-    own_test(s, u, tid)
+    t = own_test(s, u, tid)
     q = s.get(TQ, qid)
     if not q or q.test_id != tid or not 0 <= b.a < len(q.o):
         raise HTTPException(404, "Question not found.")
-    q.a, q.review = b.a, False
+    text = q.q if b.q is None else clean(b.q)
+    opts = q.o if b.o is None else [clean(v) for v in b.o]
+    if (text, opts) != (q.q, q.o):
+        if t.published:
+            raise HTTPException(409, "Unpublish the test before editing its questions.")
+        if len(opts) != len(q.o) or not 3 <= len(text) <= 2000 or any(not 1 <= len(v) <= 500 for v in opts):
+            raise HTTPException(422, f"Question {q.num}: the question and every option need text.")
+    if LOST_SYMBOL.search(text) or any(LOST_SYMBOL.search(v) for v in opts):
+        raise HTTPException(422, f"Question {q.num} still contains ■. Replace each ■ with the right "
+                                 "symbol using the maths keys, then publish again.")
+    q.q, q.o, q.a, q.review = text, opts, b.a, False
     s.commit()
     return {"ok": True}
 
@@ -680,7 +809,7 @@ class ResetIn(BaseModel):
 
 @app.post("/api/teacher/students/reset")
 def reset_student(b: ResetIn, u=Depends(teacher), s=Depends(db)):
-    phone = re.sub(r"\s", "", b.phone)
+    phone = normalise_phone(b.phone)
     st = s.query(User).filter_by(phone=phone, role="student").with_for_update().first()
     if not st:
         raise HTTPException(404, "No student account with that phone number.")

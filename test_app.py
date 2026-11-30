@@ -51,11 +51,29 @@ def test_publish_gate_and_scoring(monkeypatch):
     q=c.get(f'/api/teacher/tests/{tid}',headers=teacher).json()[0]
     assert c.put(f'/api/teacher/tests/{tid}/questions/{q["id"]}',headers=teacher,json={'a':1}).status_code==200
     assert c.post(f'/api/teacher/tests/{tid}/toggle',headers=teacher).status_code==200
+    # Confirmed but still locked: listed for students as locked, cannot be started.
+    assert [t['open'] for t in c.get('/api/tests',headers=student).json() if t['id']==tid]==[False]
+    assert c.post(f'/api/tests/{tid}/start',headers=student).status_code==403
+    other_teacher=signup('08030000005','teacher')
+    assert c.post(f'/api/teacher/tests/{tid}/open',headers=student,json={'on':True}).status_code==403
+    assert c.post(f'/api/teacher/tests/{tid}/open',headers=other_teacher,json={'on':True}).status_code==200  # any teacher
     r=c.post(f'/api/tests/{tid}/start',headers=student);assert r.status_code==200
     assert 'a' not in r.json()['questions'][0]
     aid=r.json()['id']
-    assert c.post(f'/api/attempts/{aid}/submit',headers=student,json={'answers':{'0':1}}).json()['total']==100
+    # Results stay hidden until a teacher releases them.
+    r=c.post(f'/api/attempts/{aid}/submit',headers=student,json={'answers':{'0':1}}).json()
+    assert r['status']=='pending_release' and 'total' not in r and 'review' not in r
+    row=c.get('/api/results',headers=student).json()[0]
+    assert row['hidden'] and row['score'] is None and 'correct' not in row
+    assert c.get(f'/api/attempts/{aid}/result',headers=student).status_code==403
+    assert c.post(f'/api/teacher/tests/{tid}/release',headers=student,json={'on':True}).status_code==403
+    assert c.post(f'/api/teacher/tests/{tid}/release',headers=other_teacher,json={'on':True}).status_code==200
     assert c.post(f'/api/attempts/{aid}/submit',headers=student,json={'answers':{'0':0}}).json()['total']==100
+    assert c.get('/api/results',headers=student).json()[0]['score']==100
+    assert c.get(f'/api/attempts/{aid}/result',headers=student).status_code==200
+    # Locking again stops new starts.
+    c.post(f'/api/teacher/tests/{tid}/open',headers=teacher,json={'on':False})
+    assert c.post(f'/api/tests/{tid}/start',headers=student).status_code==403
 
 def test_aloc_contract(monkeypatch):
     row={'id':'q1','text':'2 + 2?','options':{'A':'3','B':'4'},'correctAnswer':'B'}
@@ -213,6 +231,8 @@ def test_student_can_reopen_own_result_breakdown_only(monkeypatch):
                                                          {'q':'1 + 1?','o':['2','5'],'a':0,'review':False}])
     tid=c.post('/api/teacher/tests/upload',headers=teacher,data={'title':'Sums'},files={'file':('t.pdf',b'%PDF mock','application/pdf')}).json()['id']
     c.post(f'/api/teacher/tests/{tid}/toggle',headers=teacher)
+    c.post(f'/api/teacher/tests/{tid}/open',headers=teacher,json={'on':True})
+    c.post(f'/api/teacher/tests/{tid}/release',headers=teacher,json={'on':True})
     aid=c.post(f'/api/tests/{tid}/start',headers=student).json()['id']
     assert c.get(f'/api/attempts/{aid}/result',headers=student).status_code==404      # not submitted yet
     c.post(f'/api/attempts/{aid}/submit',headers=student,json={'answers':{'0':1,'1':1}})
@@ -312,6 +332,7 @@ def test_every_teacher_sees_all_results(monkeypatch):
     monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False}])
     tid=c.post('/api/teacher/tests/upload',headers=owner,data={'title':'Shared maths'},files={'file':('t.pdf',b'%PDF mock','application/pdf')}).json()['id']
     c.post(f'/api/teacher/tests/{tid}/toggle',headers=owner,json={})
+    c.post(f'/api/teacher/tests/{tid}/open',headers=other,json={'on':True})
     aid=c.post(f'/api/tests/{tid}/start',headers=student).json()['id']
     assert c.post(f'/api/attempts/{aid}/submit',headers=student,json={'answers':{'0':1}}).status_code==200
     listed=[t for t in c.get('/api/teacher/all-tests',headers=other).json() if t['id']==tid][0]

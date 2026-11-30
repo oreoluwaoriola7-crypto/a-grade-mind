@@ -6,7 +6,7 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Req
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import List, Optional
-from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, ForeignKey, JSON, update, text, func
+from sqlalchemy import create_engine, Column, Integer, String, Float, Boolean, ForeignKey, JSON, update, text, func, inspect
 from sqlalchemy.orm import sessionmaker, declarative_base
 
 # ---------- config ----------
@@ -54,7 +54,9 @@ class Test(Base):
     title = Column(String(200))
     subject = Column(String(80))
     minutes = Column(Integer, default=60)
-    published = Column(Boolean, default=True)
+    published = Column(Boolean, default=True)   # answer key confirmed by the uploading teacher
+    opened = Column(Boolean, default=False)     # any teacher has unlocked it for students
+    released = Column(Boolean, default=False)   # any teacher has let students see their results
     owner_id = Column(Integer, ForeignKey("users.id"), index=True)
     created = Column(Float, default=time.time)
 
@@ -128,6 +130,14 @@ class BankProgress(Base):
 
 
 Base.metadata.create_all(engine)
+# Add the lock/release columns to an existing tests table. Tests that were already live stay
+# open with results visible, so nothing changes for students mid-term; new tests start locked.
+_test_cols = {c["name"] for c in inspect(engine).get_columns("tests")}
+with engine.begin() as conn:
+    for col in ("opened", "released"):
+        if col not in _test_cols:
+            conn.execute(text(f"ALTER TABLE tests ADD COLUMN {col} BOOLEAN NOT NULL DEFAULT FALSE"))
+            conn.execute(text(f"UPDATE tests SET {col} = TRUE WHERE published = TRUE"))
 # Existing flagged tests must also respect the publishing gate after upgrade.
 with Session.begin() as session:
     if engine.dialect.name == "postgresql":
@@ -682,14 +692,26 @@ def save(aid: int, b: AnsIn, u=Depends(me), s=Depends(db)):
     return {"ok": True}
 
 
+def hidden(s, a):
+    """A class-test result stays hidden from the student until a teacher releases that test's results."""
+    if a.kind != "test":
+        return False
+    t = s.get(Test, a.test_id) if a.test_id else None
+    return not (t and t.released)
+
+
+WAITING = {"status": "pending_release",
+           "message": "Your answers are submitted. Your teacher will release the results."}
+
+
 @app.post("/api/attempts/{aid}/submit")
 def submit(aid: int, b: AnsIn, u=Depends(me), s=Depends(db)):
     a = own(s, u, aid)
-    if a.submitted:
-        return a.result
-    late = time.time() > a.deadline + GRACE
-    ans = (a.answers or {}) if late else clean_answers(b.answers, len(a.qdata))
-    return finalize(s, a, ans, late)
+    if not a.submitted:
+        late = time.time() > a.deadline + GRACE
+        ans = (a.answers or {}) if late else clean_answers(b.answers, len(a.qdata))
+        finalize(s, a, ans, late)
+    return dict(WAITING, title=a.title) if hidden(s, a) else a.result
 
 
 # ---------- teacher: PDF -> test ----------
@@ -745,6 +767,7 @@ def upload(file: UploadFile = File(...), title: str = Form(...), subject: str = 
 @app.get("/api/teacher/tests")
 def my_tests(u=Depends(teacher), s=Depends(db)):
     return [{"id": t.id, "title": t.title, "subject": t.subject, "published": t.published,
+             "opened": bool(t.opened), "released": bool(t.released),
              "count": s.query(TQ).filter_by(test_id=t.id).count()}
             for t in s.query(Test).filter_by(owner_id=u.id).order_by(Test.id.desc()).all()]
 
@@ -802,8 +825,38 @@ def toggle(tid: int, u=Depends(teacher), s=Depends(db)):
         if not questions or any(q.review for q in questions):
             raise HTTPException(409, "Review and confirm every flagged answer before publishing.")
     t.published = not t.published
+    if not t.published:
+        t.opened = False
     s.commit()
     return {"published": t.published}
+
+
+class FlagIn(BaseModel):
+    on: bool
+
+
+@app.post("/api/teacher/tests/{tid}/open")
+def open_test(tid: int, b: FlagIn, u=Depends(teacher), s=Depends(db)):
+    """Any teacher can unlock a test for students, or lock it again."""
+    t = s.get(Test, tid)
+    if not t:
+        raise HTTPException(404, "Test not found.")
+    if b.on and not t.published:
+        raise HTTPException(409, "This test's answer key has not been confirmed yet, so it cannot be opened.")
+    t.opened = b.on
+    s.commit()
+    return {"opened": t.opened}
+
+
+@app.post("/api/teacher/tests/{tid}/release")
+def release_results(tid: int, b: FlagIn, u=Depends(teacher), s=Depends(db)):
+    """Any teacher can let students see their scores for a test, or hide them again."""
+    t = s.get(Test, tid)
+    if not t:
+        raise HTTPException(404, "Test not found.")
+    t.released = b.on
+    s.commit()
+    return {"released": t.released}
 
 
 @app.get("/api/teacher/tests/{tid}/results")
@@ -825,6 +878,7 @@ def all_tests(u=Depends(teacher), s=Depends(db)):
                 .filter(Attempt.kind == "test", Attempt.submitted == True)  # noqa: E712
                 .group_by(Attempt.test_id).all())
     return [{"id": t.id, "title": t.title, "subject": t.subject, "published": t.published,
+             "opened": bool(t.opened), "released": bool(t.released),
              "teacher": owners.get(t.owner_id, ""), "mine": t.owner_id == u.id,
              "submitted": done.get(t.id, 0), "created": t.created}
             for t in s.query(Test).order_by(Test.id.desc()).all()]
@@ -873,7 +927,7 @@ def owner_users(u=Depends(owner), s=Depends(db)):
 # ---------- students: teacher tests ----------
 @app.get("/api/tests")
 def tests(u=Depends(me), s=Depends(db)):
-    return [{"id": t.id, "title": t.title, "subject": t.subject, "minutes": t.minutes}
+    return [{"id": t.id, "title": t.title, "subject": t.subject, "minutes": t.minutes, "open": bool(t.opened)}
             for t in s.query(Test).filter_by(published=True).order_by(Test.id.desc()).limit(50).all()]
 
 
@@ -885,6 +939,8 @@ def start_test(tid: int, u=Depends(me), s=Depends(db)):
     t = s.get(Test, tid)
     if not t or not t.published:
         raise HTTPException(404, "Test not available.")
+    if not t.opened:
+        raise HTTPException(403, "This test is locked. Your teacher will open it when it's time.")
     qd = [{"s": t.subject, "q": q.q, "o": q.o, "a": q.a, "sol": "", "img": ""}
           for q in s.query(TQ).filter_by(test_id=tid).order_by(TQ.num).all()]
     a = Attempt(user_id=u.id, kind="test", test_id=tid, title=t.title, qdata=qd, answers={},
@@ -904,11 +960,17 @@ def tally(result):
 @app.get("/api/results")
 def student_results(u=Depends(me), s=Depends(db)):
     import datetime
-    return [{"id": a.id, "title": a.title, "score": a.score, "kind": a.kind,
-             "out_of": 400 if a.kind == "aloc" else 100, **tally(a.result),
-             "subjects": (a.result or {}).get("subjects", []),
-             "created_at": datetime.datetime.fromtimestamp(a.created, datetime.timezone.utc).isoformat()}
-            for a in s.query(Attempt).filter_by(user_id=u.id, submitted=True).order_by(Attempt.id.desc()).limit(100)]
+    released = {t.id for t in s.query(Test.id).filter_by(released=True)}
+    out = []
+    for a in s.query(Attempt).filter_by(user_id=u.id, submitted=True).order_by(Attempt.id.desc()).limit(100):
+        row = {"id": a.id, "title": a.title, "kind": a.kind, "out_of": 400 if a.kind == "aloc" else 100,
+               "created_at": datetime.datetime.fromtimestamp(a.created, datetime.timezone.utc).isoformat()}
+        if a.kind == "test" and a.test_id not in released:
+            row.update(score=None, hidden=True, status="Waiting for your teacher to release results")
+        else:
+            row.update(score=a.score, **tally(a.result), subjects=(a.result or {}).get("subjects", []))
+        out.append(row)
+    return out
 
 
 @app.get("/api/attempts/{aid}/result")
@@ -917,6 +979,8 @@ def attempt_result(aid: int, u=Depends(me), s=Depends(db)):
     a = s.get(Attempt, aid)
     if not a or a.user_id != u.id or not a.submitted or not a.result:
         raise HTTPException(404, "Result not found.")
+    if hidden(s, a):
+        raise HTTPException(403, "Your teacher hasn't released the results for this test yet.")
     return {**a.result, "title": a.title, "late": a.late}
 
 

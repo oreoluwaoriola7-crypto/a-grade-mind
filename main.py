@@ -107,7 +107,7 @@ class AuthAudit(Base):
 
 
 class TeacherRecovery(Base):
-    """One-time recovery code a teacher saves at sign-up to reset a forgotten password."""
+    """Recovery code any user (student or teacher) saves to reset a forgotten password themselves."""
     __tablename__ = "teacher_recovery"
     user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
     code_hash = Column(String(300), nullable=False)
@@ -218,6 +218,15 @@ def new_recovery_code(s, uid):
     return "-".join(raw[i:i + 4] for i in range(0, 12, 4))
 
 
+def ensure_recovery_code(s, u, out):
+    """Give an account that has no recovery code one now, shown once in this response."""
+    if not s.get(TeacherRecovery, u.id):
+        out["recovery_code"] = new_recovery_code(s, u.id)
+        s.add(AuthAudit(actor_id=u.id, student_id=u.id, action="recovery_code_created"))
+        s.commit()
+    return out
+
+
 def clean_recovery_code(value):
     return re.sub(r"[^A-Z0-9]", "", (value or "").upper())[:24]
 
@@ -317,7 +326,7 @@ def change_password(b: ChangePassword, u=Depends(me), s=Depends(db)):
     state.version += 1
     state.must_change, state.reset_expires = False, None
     s.add(AuthAudit(actor_id=user.id, student_id=user.id, action="password_changed"))
-    return user_out(user, s)
+    return ensure_recovery_code(s, user, user_out(user, s))
 
 
 @app.post("/api/auth/register")
@@ -333,7 +342,7 @@ def register(b: Reg, s=Depends(db)):
     u = User(phone=phone, username=b.username.strip()[:40], pw=hp(b.password),
              role="teacher" if b.role == "teacher" else "student")
     s.add(u); s.flush()
-    code = new_recovery_code(s, u.id) if u.role == "teacher" else None
+    code = new_recovery_code(s, u.id)
     s.commit()
     out = user_out(u, s)
     if code:
@@ -357,7 +366,8 @@ def login(b: Login, s=Depends(db)):
     if state.must_change and (not state.reset_expires or time.time() > state.reset_expires):
         raise HTTPException(401, "Temporary password expired. Ask your teacher for another reset.")
     FAILS.pop(phone, None)
-    return user_out(u, s)
+    out = user_out(u, s)
+    return out if state.must_change else ensure_recovery_code(s, u, out)
 
 
 class Recover(BaseModel):
@@ -371,7 +381,7 @@ RECOVER_FAILS = {}
 
 @app.post("/api/auth/recover")
 def recover(b: Recover, s=Depends(db)):
-    """Teacher forgot their password: phone + saved recovery code -> new password and a fresh code."""
+    """Forgot password: phone + saved recovery code -> new password and a fresh code. Any role."""
     phone = normalise_phone(b.phone)
     n, t0 = RECOVER_FAILS.get(phone, (0, time.time()))
     if time.time() - t0 > 900:
@@ -380,18 +390,18 @@ def recover(b: Recover, s=Depends(db)):
         raise HTTPException(429, "Too many attempts. Wait 15 minutes and try again.")
     valid_password(b.new_password)
     code = clean_recovery_code(b.recovery_code)
-    u = s.query(User).filter_by(phone=phone, role="teacher").with_for_update().first()
+    u = s.query(User).filter_by(phone=phone).with_for_update().first()
     row = s.get(TeacherRecovery, u.id) if u else None
     if not u or not row or len(code) != 12 or not vp(code, row.code_hash):
         RECOVER_FAILS[phone] = (n + 1, t0)
         raise HTTPException(401, "Wrong phone number or recovery code. If you never saved a recovery code, "
-                                 "ask the site owner to reset your account.")
+                                 "ask Mr Alewi to reset your account.")
     state = auth_state(s, u.id)
     u.pw = hp(b.new_password)
     state.version += 1  # signs out every other device
     state.must_change, state.reset_expires = False, None
     fresh = new_recovery_code(s, u.id)  # the used code stops working
-    s.add(AuthAudit(actor_id=u.id, student_id=u.id, action="teacher_recovered"))
+    s.add(AuthAudit(actor_id=u.id, student_id=u.id, action="self_recovered"))
     s.commit()
     RECOVER_FAILS.pop(phone, None)
     FAILS.pop(phone, None)
@@ -406,8 +416,6 @@ class NewRecoveryCode(BaseModel):
 
 @app.post("/api/auth/recovery-code")
 def regenerate_recovery_code(b: NewRecoveryCode, u=Depends(me), s=Depends(db)):
-    if u.role != "teacher":
-        raise HTTPException(403, "Teachers only.")
     if len(b.password) > 128 or not vp(b.password, u.pw):
         raise HTTPException(400, "Current password is incorrect.")
     code = new_recovery_code(s, u.id)

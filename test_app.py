@@ -288,7 +288,7 @@ def test_teacher_recovery_code():
     assert r.status_code==200
     code=r.json()['recovery_code']
     old={'Authorization':'Bearer '+r.json()['token']}
-    assert 'recovery_code' not in register_raw('08035550101').json()  # students get none
+    student_code=register_raw('08035550101').json()['recovery_code']  # students get one too
     # Wrong code fails; lower case and missing dashes are accepted.
     bad=c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':'AAAA-BBBB-CCCC','new_password':'brand-new-password'})
     assert bad.status_code==401
@@ -300,14 +300,27 @@ def test_teacher_recovery_code():
     assert c.post('/api/auth/login',json={'phone':'08035550100','password':'brand-new-password'}).status_code==200
     # A used code cannot be reused.
     assert c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':code,'new_password':'another-password-1'}).status_code==401
-    # Students cannot use teacher recovery.
+    # A code only works for its own account.
     assert c.post('/api/auth/recover',json={'phone':'08035550101','recovery_code':code,'new_password':'another-password-1'}).status_code==401
+    # Students reset their own password with their own code.
+    r2=c.post('/api/auth/recover',json={'phone':'08035550101','recovery_code':student_code,'new_password':'student-new-password'})
+    assert r2.status_code==200 and r2.json()['user']['role']=='student' and r2.json()['recovery_code']!=student_code
     # Regenerating needs the current password and cancels the previous code.
     h={'Authorization':'Bearer '+r.json()['token']}
     assert c.post('/api/auth/recovery-code',headers=h,json={'password':'wrong-password'}).status_code==400
     newer=c.post('/api/auth/recovery-code',headers=h,json={'password':'brand-new-password'}).json()['recovery_code']
     assert c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':fresh,'new_password':'another-password-1'}).status_code==401
     assert c.post('/api/auth/recover',json={'phone':'08035550100','recovery_code':newer,'new_password':'another-password-1'}).status_code==200
+
+
+def test_existing_accounts_get_a_code_once_at_sign_in():
+    signup('08035550400')
+    with m.Session.begin() as s:  # simulate an account created before students had codes
+        s.query(m.TeacherRecovery).filter_by(user_id=s.query(m.User).filter_by(phone='08035550400').one().id).delete()
+    login=lambda: c.post('/api/auth/login',json={'phone':'08035550400','password':'original-password'}).json()
+    code=login()['recovery_code']
+    assert 'recovery_code' not in login()  # shown only once
+    assert c.post('/api/auth/recover',json={'phone':'08035550400','recovery_code':code,'new_password':'recovered-password'}).status_code==200
 
 
 def test_recovery_rate_limit():

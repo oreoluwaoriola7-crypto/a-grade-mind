@@ -12,9 +12,18 @@ def signup(phone, role='student'):
     return {'Authorization':'Bearer '+r.json()['token']}
 
 def test_reset_workflow():
+    m.OWNER_PHONES.add('08030000001')
     teacher=signup('08030000001','teacher'); student=signup('08030000002')
+    other_teacher=signup('08030000077','teacher')
     reset={'phone':'08030000002','password':'temporary-password'}
     assert c.post('/api/teacher/students/reset',headers=student,json=reset).status_code==403
+    assert c.post('/api/teacher/students/reset',headers=other_teacher,json=reset).status_code==403
+    assert c.get('/api/auth/me',headers=teacher).json()['is_owner']
+    assert not c.get('/api/auth/me',headers=other_teacher).json()['is_owner']
+    assert c.get('/api/owner/users',headers=other_teacher).status_code==403
+    assert c.get('/api/owner/users',headers=student).status_code==403
+    r=c.get('/api/owner/users',headers=teacher).json()
+    assert r['total']>=3 and all('pw' not in x for x in r['users'])
     assert c.post('/api/teacher/students/reset',headers=teacher,json=reset).status_code==200
     assert c.get('/api/tests',headers=student).status_code==401
     r=c.post('/api/auth/login',json={'phone':reset['phone'],'password':reset['password']})

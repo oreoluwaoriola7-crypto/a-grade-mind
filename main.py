@@ -16,6 +16,8 @@ for old in ("postgres://", "postgresql://"):
         DB = DB.replace(old, "postgresql+psycopg2://", 1)
 SECRET = os.environ["JWT_SECRET"]  # required
 TEACHER_CODE = os.getenv("TEACHER_CODE", "")
+# Site owners (the developer and Mr Alewi). Only they can reset other people's passwords.
+OWNER_PHONES = {p.strip() for p in os.getenv("OWNER_PHONES", "09162184701,08129144743").split(",") if p.strip()}
 ALOC = os.getenv("ALOC_BASE", "https://dev.aloc.com.ng/api/v1")
 ALOC_KEY = os.getenv("ALOC_TOKEN", "")
 PRODUCTION = os.getenv("APP_ENV") == "production"
@@ -241,6 +243,16 @@ def me(request: Request, s=Depends(db)):
     return u
 
 
+def is_owner(u):
+    return u.role == "teacher" and u.phone in OWNER_PHONES
+
+
+def owner(u=Depends(me)):
+    if not is_owner(u):
+        raise HTTPException(403, "Only the site owners can reset passwords.")
+    return u
+
+
 def teacher(u=Depends(me)):
     if u.role != "teacher":
         raise HTTPException(403, "Teachers only.")
@@ -267,13 +279,13 @@ def user_out(u, s):
     state = auth_state(s, u.id)
     s.commit()
     return {"token": token(u, state), "user": {"id": u.id, "username": u.username,
-            "role": u.role, "must_change_password": state.must_change}}
+            "role": u.role, "is_owner": is_owner(u), "must_change_password": state.must_change}}
 
 
 @app.get("/api/auth/me")
 def profile(u=Depends(me), s=Depends(db)):
     state = s.get(AuthState, u.id)
-    return {"id": u.id, "username": u.username, "role": u.role,
+    return {"id": u.id, "username": u.username, "role": u.role, "is_owner": is_owner(u),
             "must_change_password": bool(state and state.must_change)}
 
 
@@ -824,7 +836,7 @@ class ResetIn(BaseModel):
 
 
 @app.post("/api/teacher/students/reset")
-def reset_student(b: ResetIn, u=Depends(teacher), s=Depends(db)):
+def reset_student(b: ResetIn, u=Depends(owner), s=Depends(db)):
     phone = normalise_phone(b.phone)
     st = s.query(User).filter_by(phone=phone, role="student").with_for_update().first()
     if not st:
@@ -839,6 +851,23 @@ def reset_student(b: ResetIn, u=Depends(teacher), s=Depends(db)):
     s.commit()
     FAILS.pop(phone, None)
     return {"ok": True, "username": st.username, "expires_in_hours": 24}
+
+
+@app.get("/api/owner/users")
+def owner_users(u=Depends(owner), s=Depends(db)):
+    """Owner dashboard: every account with sign-up date and activity. Never returns passwords."""
+    from sqlalchemy import func
+    stats = {uid: (n, last) for uid, n, last in s.query(
+        Attempt.user_id, func.count(Attempt.id), func.max(Attempt.created)).filter(
+        Attempt.submitted == True).group_by(Attempt.user_id).all()}  # noqa: E712
+    users = s.query(User).order_by(User.id.desc()).all()
+    return {"total": len(users),
+            "students": sum(x.role == "student" for x in users),
+            "teachers": sum(x.role == "teacher" for x in users),
+            "users": [{"id": x.id, "username": x.username, "phone": x.phone, "role": x.role,
+                       "owner": is_owner(x), "joined": x.created,
+                       "attempts": stats.get(x.id, (0, None))[0],
+                       "last_active": stats.get(x.id, (0, None))[1]} for x in users]}
 
 
 # ---------- students: teacher tests ----------

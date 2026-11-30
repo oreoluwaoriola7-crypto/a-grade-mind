@@ -32,7 +32,9 @@ EXAM_MIN = int(os.getenv("EXAM_MINUTES", "120"))
 GRACE = 30  # seconds allowed after the deadline for the final submit
 
 kw = ({"connect_args": {"check_same_thread": False}} if DB.startswith("sqlite")
-      else {"pool_size": 10, "max_overflow": 10, "pool_pre_ping": True})
+      # Small pool: stays under the Supabase pooler's client limit; extra requests wait their turn.
+      else {"pool_size": int(os.getenv("DB_POOL", "5")), "max_overflow": int(os.getenv("DB_OVERFLOW", "5")),
+            "pool_timeout": 60, "pool_pre_ping": True, "pool_recycle": 1800})
 engine = create_engine(DB, **kw)
 Session = sessionmaker(bind=engine, autoflush=False)
 Base = declarative_base()
@@ -161,14 +163,21 @@ def db():
 
 
 # ---------- auth ----------
+# Each password hash needs ~16 MB of memory and real CPU. When a whole class signs in at once, run
+# only a few at a time so the rest queue for a moment instead of exhausting a small server's memory.
+HASH_SLOTS = threading.BoundedSemaphore(int(os.getenv("HASH_CONCURRENCY", "2")))
+
+
 def hp(pw):
     salt = os.urandom(16)
-    return salt.hex() + ":" + hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1).hex()
+    with HASH_SLOTS:
+        return salt.hex() + ":" + hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1).hex()
 
 
 def vp(pw, stored):
     salt, h = stored.split(":")
-    t = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1).hex()
+    with HASH_SLOTS:
+        t = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1).hex()
     return hmac.compare_digest(t, h)
 
 
@@ -359,7 +368,9 @@ def login(b: Login, s=Depends(db)):
     if n >= 8:
         raise HTTPException(429, "Too many attempts. Wait a few minutes.")
     u = s.query(User).filter_by(phone=phone).first()
-    if not u or len(b.password) > 128 or not vp(b.password, u.pw):
+    stored = u.pw if u else None
+    s.rollback()  # hand the DB connection back while this sign-in waits for a password-check slot
+    if not u or len(b.password) > 128 or not vp(b.password, stored):
         FAILS[phone] = (n + 1, t0)
         raise HTTPException(401, "Wrong phone number or password.")
     state = auth_state(s, u.id)
@@ -723,37 +734,40 @@ def submit(aid: int, b: AnsIn, u=Depends(me), s=Depends(db)):
 
 
 # ---------- teacher: PDF -> test ----------
-def extract_objectives(pdf: bytes):
+def extract_objectives(pdf: bytes, notes=None):
+    """PDF -> questions. Problems the teacher can fix on the review screen are flagged, not rejected;
+    `notes` receives messages to show the teacher after upload."""
     import subprocess, sys
     from objective_parser import parse_objectives
+    notes = [] if notes is None else notes
     try:
         result = subprocess.run(
             [sys.executable, os.path.join(os.path.dirname(__file__), "extract_pdf.py")],
-            input=pdf, capture_output=True, timeout=25, check=True)
-        questions = parse_objectives(result.stdout.decode("utf-8"))
-        # A key entry like "NO VALID OPTION" is an answer the teacher must settle, not a missing one.
-        missing = [q["id"][1:] for q in questions if not q["correctAnswer"] and not q["voided"]]
-        if missing:
-            shown = ", ".join(missing[:15]) + (" ..." if len(missing) > 15 else "")
-            raise ValueError(f"No answer found for question(s) {shown}. Add an Answer key section or Answer: B after each question.")
-        # Flagged questions (voided key entry or symbols lost in the PDF) block publishing until the
-        # teacher fixes them in the review screen; a voided one has no answer (None) until then.
+            input=pdf, capture_output=True, timeout=60, check=True)
+        if b"HAS_IMAGES" in result.stderr:
+            notes.append("This PDF contains pictures or diagrams. They are not shown to students, so check any "
+                         "question that needs a diagram and reword it or remove it.")
+        questions = parse_objectives(result.stdout.decode("utf-8"), notes)
+        # Questions without a confirmed answer have a = None and are flagged: the teacher picks the
+        # answer on the review screen, and publishing stays blocked until every flag is cleared.
         return [{"q": clean(q["text"]), "o": [clean(v) for v in q["options"].values()],
                  "a": list(q["options"]).index(q["correctAnswer"]) if q["correctAnswer"] else None,
                  "review": q["needs_review"]} for q in questions]
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+    except subprocess.TimeoutExpired:
+        raise HTTPException(422, "This PDF took too long to read. Split it into smaller files and upload each one.")
     except subprocess.CalledProcessError as exc:
         err = (exc.stderr or b"").decode("utf-8", "replace")
-        if "Image-bearing PDF" in err:
-            raise HTTPException(422, "This PDF contains an image (a logo, diagram or scanned page). "
-                                     "Remove images and export again as a text-only PDF.")
         if "Invalid text length" in err:
-            raise HTTPException(422, "No readable text was found. Scanned or photographed PDFs cannot be read; "
-                                     "export the document from Word or Google Docs as PDF instead.")
-        raise HTTPException(422, "Use a text PDF, up to 25 pages and 10 MB, without images or diagrams. Scanned PDFs cannot be read. Follow the example format below.")
+            raise HTTPException(422, "No readable text was found. This looks like a scanned or photographed PDF. "
+                                     "Type the questions in Word or Google Docs and save/download as PDF.")
+        if "Invalid pages" in err:
+            raise HTTPException(422, "This PDF is password-protected or longer than 60 pages. Remove the password "
+                                     "or split it into smaller files.")
+        raise HTTPException(422, "This file could not be opened as a PDF. Save it again as PDF and retry.")
     except (subprocess.SubprocessError, UnicodeError):
-        raise HTTPException(422, "Use a text PDF, up to 25 pages and 10 MB, without images or diagrams. Scanned PDFs cannot be read. Follow the example format below.")
+        raise HTTPException(422, "This file could not be opened as a PDF. Save it again as PDF and retry.")
 
 
 @app.post("/api/teacher/tests/upload")
@@ -762,14 +776,16 @@ def upload(file: UploadFile = File(...), title: str = Form(...), subject: str = 
     data = file.file.read(10 * 1024 * 1024 + 1)
     if len(data) > 10 * 1024 * 1024 or not data.startswith(b"%PDF"):
         raise HTTPException(422, "Upload a PDF smaller than 10 MB.")
-    qs = extract_objectives(data)
+    notes = []
+    qs = extract_objectives(data, notes)
     t = Test(title=title.strip()[:200], subject=subject.strip()[:80] or "General",
              minutes=max(5, min(minutes, 180)), published=False, owner_id=u.id)
     s.add(t); s.flush()
     for i, q in enumerate(qs, 1):
         s.add(TQ(test_id=t.id, num=i, q=q["q"], o=q["o"], a=q["a"], review=q["review"]))
     s.commit()
-    return {"id": t.id, "count": len(qs), "flagged": sum(q["review"] for q in qs), "published": False}
+    return {"id": t.id, "count": len(qs), "flagged": sum(q["review"] for q in qs), "published": False,
+            "note": " ".join(notes)}
 
 
 @app.get("/api/teacher/tests")

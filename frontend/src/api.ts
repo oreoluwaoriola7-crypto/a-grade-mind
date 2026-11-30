@@ -23,7 +23,7 @@ export async function api(path:string,body?:any,method?:string):Promise<any>{
  if(path==='teacher/integrations'){await request('health');return {database:'connected',phone_auth:'phone and password',aloc:'configured'};}
  if(path==='teacher/integrations/check-aloc'){const r=await request('aloc/test');return {checks:[{subject:'Chemistry',status:r.got?'available':'no questions'}],note:'Chemistry API request completed. Other subjects are checked when starting practice.'};}
  if(path==='teacher/objectives'){papers=(await request('teacher/tests')).map(paper);return papers;}
- if(path==='teacher/objectives/upload'){body.set('minutes',body.get('duration_minutes'));body.set('publish','false');const r=await request('teacher/tests/upload',body);await api('teacher/objectives');return api(`teacher/objectives/${r.id}`);}
+ if(path==='teacher/objectives/upload'){body.set('minutes',body.get('duration_minutes'));body.set('publish','false');const r=await request('teacher/tests/upload',body);await api('teacher/objectives');const d=await api(`teacher/objectives/${r.id}`);return {...d,preparation_note:[`${r.count} question${r.count===1?'':'s'} found.`,r.note].filter(Boolean).join(' ')};}
  match=path.match(/^teacher\/objectives\/(\d+)(?:\/(publish|results))?$/);
  if(match){const id=match[1];if(match[2]==='publish'){for(const q of body.questions)await request(`teacher/tests/${id}/questions/${q.id}`,{a:letters.indexOf(q.correctAnswer),q:q.text,o:Object.values(q.options)},'PUT');return request(`teacher/tests/${id}/toggle`,{});}
  if(match[2]==='results')return (await request(`teacher/tests/${id}/results`)).map((r:any)=>({...r,result:{score:r.score}}));

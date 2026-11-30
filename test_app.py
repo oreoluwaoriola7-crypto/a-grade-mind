@@ -43,7 +43,7 @@ def test_reset_workflow():
 
 def test_publish_gate_and_scoring(monkeypatch):
     teacher=signup('08030000003','teacher'); student=signup('08030000004')
-    monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':True}])
+    monkeypatch.setattr(m,'extract_objectives',lambda pdf,notes=None:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':True}])
     r=c.post('/api/teacher/tests/upload',headers=teacher,data={'title':'Math'},files={'file':('test.pdf',b'%PDF mock','application/pdf')})
     assert r.status_code==200 and not r.json()['published']
     tid=r.json()['id']
@@ -101,9 +101,9 @@ def test_real_pdf_and_missing_key():
     lines=['1. What is 2 + 2?','A. 3','B. 4','C. 5','D. 6']
     result=m.extract_objectives(pdf(lines+['Answer key','1. B']))
     assert result[0]['a']==1 and result[0]['o']==['3','4','5','6']
-    import pytest
-    with pytest.raises(m.HTTPException) as err:m.extract_objectives(pdf(lines))
-    assert err.value.status_code==422
+    # A missing answer no longer rejects the upload: the question is flagged for the teacher.
+    result=m.extract_objectives(pdf(lines))
+    assert result[0]['a'] is None and result[0]['review']
 
 
 def test_provider_error_explains_rejection_without_exposing_token(monkeypatch):
@@ -226,7 +226,7 @@ def test_objective_parser_tolerates_common_pdf_layouts():
 
 def test_student_can_reopen_own_result_breakdown_only(monkeypatch):
     teacher=signup('08030000021','teacher'); student=signup('08030000022'); other=signup('08030000023')
-    monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False},
+    monkeypatch.setattr(m,'extract_objectives',lambda pdf,notes=None:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False},
                                                          {'q':'3 + 3?','o':['6','7'],'a':0,'review':False},
                                                          {'q':'1 + 1?','o':['2','5'],'a':0,'review':False}])
     tid=c.post('/api/teacher/tests/upload',headers=teacher,data={'title':'Sums'},files={'file':('t.pdf',b'%PDF mock','application/pdf')}).json()['id']
@@ -248,7 +248,7 @@ def test_student_can_reopen_own_result_breakdown_only(monkeypatch):
 
 def test_teacher_fixes_lost_maths_symbols_before_publishing(monkeypatch):
     teacher=signup('08030000031','teacher')
-    monkeypatch.setattr(m,'extract_objectives',lambda pdf:[
+    monkeypatch.setattr(m,'extract_objectives',lambda pdf,notes=None:[
         {'q':'Convert 101■ to base ten.','o':['3','4','5','6'],'a':2,'review':True},
         {'q':'Evaluate 3/5 + 2/3','o':['17/15','16/15','13/15','11/15'],'a':None,'review':True}])
     tid=c.post('/api/teacher/tests/upload',headers=teacher,files={'file':('t.pdf',b'%PDF-1.4','application/pdf')},
@@ -330,6 +330,13 @@ def test_recovery_rate_limit():
     assert c.post('/api/auth/recover',json={'phone':'08035550200','recovery_code':'AAAA-BBBB-CCCC','new_password':'brand-new-password'}).status_code==429
 
 
+def test_inline_answer_at_page_bottom_is_not_a_footer():
+    from objective_parser import parse_objectives
+    page=lambda n,a: f"{n}. Question {n}?\nA. one\nB. two\nC. three\nD. four\nAnswer: {a}"
+    qs=parse_objectives('\f'.join([page(1,'C'),page(2,'C'),page(3,'C')]))
+    assert [q['correctAnswer'] for q in qs]==['c','c','c']
+
+
 def test_math_jamb_pdf_parses():
     import pathlib, pytest
     pdf=pathlib.Path(__file__).parent.parent/'mathematics_jamb_standard_50_questions_with_answer_key.pdf'
@@ -342,7 +349,7 @@ def test_math_jamb_pdf_parses():
 
 def test_every_teacher_sees_all_results(monkeypatch):
     owner=signup('08035550300','teacher'); other=signup('08035550301','teacher'); student=signup('08035550302')
-    monkeypatch.setattr(m,'extract_objectives',lambda pdf:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False}])
+    monkeypatch.setattr(m,'extract_objectives',lambda pdf,notes=None:[{'q':'2 + 2?','o':['3','4'],'a':1,'review':False}])
     tid=c.post('/api/teacher/tests/upload',headers=owner,data={'title':'Shared maths'},files={'file':('t.pdf',b'%PDF mock','application/pdf')}).json()['id']
     c.post(f'/api/teacher/tests/{tid}/toggle',headers=owner,json={})
     c.post(f'/api/teacher/tests/{tid}/open',headers=other,json={'on':True})
@@ -368,3 +375,54 @@ def test_owner_reset_script(monkeypatch, capsys):
     assert c.post('/api/auth/login',json={'phone':'09162184701','password':'owner-new-password'}).status_code==200
     r=c.post('/api/auth/recover',json={'phone':'09162184701','recovery_code':code,'new_password':'after-recovery-pw'})
     assert r.status_code==200
+
+
+def test_parser_flags_problems_instead_of_rejecting():
+    from objective_parser import parse_objectives
+    q = lambda n, extra='': f'{n}. Question {n}?\nA. one\nB. two\nC. three\nD. four{extra}'
+    # Numbered cover-page instructions are skipped; the real questions start again at 1.
+    notes = []
+    parsed = parse_objectives('Instructions\n1. Answer all questions.\n2. Each carries 1 mark.\n'
+                              + q(1, '\nAnswer: B') + '\n' + q(2, '\nAnswer: C'), notes)
+    assert [x['correctAnswer'] for x in parsed] == ['b', 'c'] and not any(x['needs_review'] for x in parsed)
+    # A theory section after the objectives is not glued onto the last option.
+    parsed = parse_objectives(q(1, '\nAnswer: A') + '\nSECTION B: Theory\n1. Explain inertia.\n2. Define force.')
+    assert len(parsed) == 1 and parsed[0]['options']['d'] == 'four'
+    # Missing answer, key/inline disagreement, answer not among options, three options: all flagged, none rejected.
+    notes = []
+    parsed = parse_objectives(q(1) + '\n' + q(2, '\nAnswer: A') + '\n3. Pick one\nA. x\nB. y\nC. z\nAnswer: E\n'
+                              + q(4) + '\nAnswer key\n2. B\n4. D', notes)
+    assert [x['correctAnswer'] for x in parsed] == ['', '', '', 'd']
+    assert [x['needs_review'] for x in parsed] == [True, True, True, False]
+    assert list(parsed[2]['options']) == ['a', 'b', 'c'] and 'disagree' in parsed[1]['explanation']
+    assert any('1, 2, 3' in n for n in notes)
+    # Conflicting key entries are flagged too.
+    parsed = parse_objectives(q(1) + '\nAnswer key\n1. A\n1. B')
+    assert parsed[0]['needs_review'] and parsed[0]['correctAnswer'] == ''
+    # Only a file with no numbered objective questions at all is rejected.
+    import pytest
+    with pytest.raises(ValueError):
+        parse_objectives('Just a letter to parents with no questions in it at all.')
+
+
+def test_flagged_upload_must_be_fixed_before_publishing(monkeypatch):
+    teacher = signup('08035550500', 'teacher')
+    monkeypatch.setattr(m, 'extract_objectives',
+                        lambda pdf, notes=None: [{'q': 'No key?', 'o': ['1', '2', '3', '4'], 'a': None, 'review': True}])
+    r = c.post('/api/teacher/tests/upload', headers=teacher, data={'title': 'Flagged'},
+               files={'file': ('t.pdf', b'%PDF mock', 'application/pdf')})
+    assert r.status_code == 200 and r.json()['flagged'] == 1
+    tid = r.json()['id']
+    assert c.post(f'/api/teacher/tests/{tid}/toggle', headers=teacher).status_code == 409   # can't publish yet
+    q = c.get(f'/api/teacher/tests/{tid}', headers=teacher).json()[0]
+    assert q['a'] is None
+    assert c.put(f'/api/teacher/tests/{tid}/questions/{q["id"]}', headers=teacher, json={'a': 2}).status_code == 200
+    assert c.post(f'/api/teacher/tests/{tid}/toggle', headers=teacher).status_code == 200
+
+
+def test_answer_with_option_text_in_brackets_and_end_marker():
+    from objective_parser import parse_objectives
+    parsed = parse_objectives('SECTION A | Questions 1-2\n1.\nForce on 5 kg at 4 m/s2?\nA. 10 N\nB. 15 N\nC. 20 N\nD. 25 N\n'
+                              'Answer: C  (20 N)\n2.\nUnit of momentum?\nA. N\nB. J\nC. kgm/s\nD. W\nAnswer: C (kgm/s)\n'
+                              '— End of Questions —')
+    assert [x['correctAnswer'] for x in parsed] == ['c', 'c'] and parsed[1]['options']['d'] == 'W'
